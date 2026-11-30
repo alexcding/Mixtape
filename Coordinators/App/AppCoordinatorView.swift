@@ -37,6 +37,9 @@ struct AppCoordinatorView: View {
                 miniPlayerOverlay(videoId: videoId)
             }
         }
+        .background(MixtapePalette.background(colorScheme))
+        .tint(MixtapePalette.accent)
+        .environment(\.openArtist, openArtist)
         .animation(.easeInOut(duration: 0.2), value: playerManager.showMiniPlayer)
         .overlay {
             if coordinator.showCommandBarSheet {
@@ -54,26 +57,79 @@ struct AppCoordinatorView: View {
         }
     }
 
+    private func openArtist(_ artist: Artist) {
+        guard artist.hasNavigableBrowseID else { return }
+        #if os(iOS)
+        showFullscreenPlayer = false
+        #endif
+        switch coordinator.navigationSelection {
+        case .search:
+            coordinator.searchCoordinator.didSelectArtist(artist)
+        case .explore:
+            coordinator.discoverCoordinator.didSelectArtist(artist)
+        case .library, .libraryArtists, .libraryAlbums, .libraryPlaylist:
+            coordinator.libraryCoordinator.didSelectArtist(artist)
+        case .home, .none:
+            coordinator.homeCoordinator.didSelectArtist(artist)
+        }
+    }
+
     // MARK: - Mini Player Overlay
 
     @ViewBuilder
     private func miniPlayerOverlay(videoId: String) -> some View {
         let showMiniPlayer = playerManager.showMiniPlayer
-
+        #if os(iOS)
+        ZStack {
+            if showMiniPlayer {
+                Color.black.opacity(0.58).ignoresSafeArea()
+            }
+            VStack(spacing: 0) {
+                if showMiniPlayer {
+                    HStack {
+                        Text("YouTube Music – Web Player")
+                            .font(.headline)
+                        Spacer()
+                        Button("Réduire") { playerManager.miniPlayerDismissed() }
+                            .buttonStyle(.bordered)
+                    }
+                    .padding(12)
+                    Text("Appuyez sur Lecture dans la page pour autoriser l'audio sur iOS.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
+                }
+                PersistentPlayerView(
+                    videoId: videoId,
+                    isExpanded: showMiniPlayer,
+                    playerManager: coordinator.playerManager,
+                    webKitManager: coordinator.webKitManager
+                )
+                .frame(width: showMiniPlayer ? nil : 8, height: showMiniPlayer ? 540 : 8)
+                .opacity(showMiniPlayer ? 1 : 0.001)
+                .allowsHitTesting(showMiniPlayer)
+            }
+            .frame(maxWidth: showMiniPlayer ? .infinity : 8)
+            .background(showMiniPlayer ? Color(uiColor: .systemBackground) : .clear)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
+            .padding(showMiniPlayer ? 12 : 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .allowsHitTesting(showMiniPlayer)
+        #else
         PersistentPlayerView(
             videoId: videoId,
             isExpanded: showMiniPlayer,
             playerManager: coordinator.playerManager,
             webKitManager: coordinator.webKitManager
         )
-            .frame(
-                width: 0.01,
-                height: 0.01
-            )
+            .frame(width: 0.01, height: 0.01)
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .opacity(showMiniPlayer ? 0.95 : 0)
             .allowsHitTesting(showMiniPlayer)
             .opacity(0.001)
+        #endif
     }
 
     // MARK: - Command Bar Overlay
@@ -240,6 +296,15 @@ struct AppCoordinatorView: View {
     #endif
 
     #if os(iOS)
+    private var selectedMusicTab: MixtapeMainTab {
+        switch coordinator.navigationSelection {
+        case .search: .search
+        case .explore: .discovery
+        case .library, .libraryArtists, .libraryAlbums, .libraryPlaylist: .library
+        default: .home
+        }
+    }
+
     @ViewBuilder
     private func iOSMainContent() -> some View {
         TabView(selection: $coordinator.navigationSelection) {
@@ -258,13 +323,13 @@ struct AppCoordinatorView: View {
             }
             .accessibilityIdentifier(AccessibilityID.Sidebar.exploreItem)
 
-            Tab("Library", systemImage: "music.note.square.stack.fill", value: NavigationItem.library) {
+            Tab("Bibliothèque", systemImage: "square.stack.fill", value: NavigationItem.library) {
                 LazyView {
                     LibraryCoordinatorView(coordinator: coordinator.libraryCoordinator)
                 }
             }
             
-            Tab("Search", systemImage: "magnifyingglass", value: NavigationItem.search, role: .search) {
+            Tab("Search", systemImage: "magnifyingglass", value: NavigationItem.search) {
                 LazyView {
                     SearchCoordinatorView(
                         coordinator: coordinator.searchCoordinator,
@@ -275,25 +340,34 @@ struct AppCoordinatorView: View {
             .accessibilityIdentifier(AccessibilityID.Sidebar.searchItem)
         }
         .environment(playerBarAppearance)
-        .tabViewStyle(.sidebarAdaptable)
-        .tabViewBottomAccessory {
-            PlayerBar(viewModel: coordinator.playerViewModel, actualColorScheme: colorScheme, showFullscreenPlayer: $showFullscreenPlayer)
-                .matchedTransitionSource(id: "player", in: playerNamespace)
-                .bottomAccessorySizeConstrained()
+        .environment(\.mixtapeMiniPlayerVisible, false)
+        .toolbar(.hidden, for: .tabBar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 6) {
+                if playerManager.currentTrack != nil {
+                    PlayerBar(viewModel: coordinator.playerViewModel, actualColorScheme: colorScheme,
+                        showFullscreenPlayer: $showFullscreenPlayer)
+                        .environment(playerBarAppearance)
+                        .matchedTransitionSource(id: "player", in: playerNamespace)
+                        .padding(.horizontal, 8)
+                }
+                MixtapeBottomNavigation(selected: selectedMusicTab) { tab in
+                    switch tab {
+                    case .home: coordinator.navigationSelection = .home
+                    case .discovery: coordinator.navigationSelection = .explore
+                    case .library: coordinator.navigationSelection = .library
+                    case .search: coordinator.navigationSelection = .search
+                    }
+                }
+            }
+            .padding(.top, 6)
+            .background(MixtapePalette.background(colorScheme).ignoresSafeArea(edges: .bottom))
         }
-        .tabBarMinimizeBehavior(.onScrollDown)
         .fullScreenCover(isPresented: $showFullscreenPlayer) {
-            ScrollView {
-
-            }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                PlayerBarCover(
-                    viewModel: coordinator.playerViewModel,
-                    onDismiss: { showFullscreenPlayer = false }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .navigationTransition(.zoom(sourceID: "player", in: playerNamespace))
+            PlayerBarCover(viewModel: coordinator.playerViewModel,
+                onDismiss: { showFullscreenPlayer = false })
+                .environment(\.colorScheme, colorScheme)
+                .navigationTransition(.zoom(sourceID: "player", in: playerNamespace))
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .toolbar {
@@ -303,7 +377,7 @@ struct AppCoordinatorView: View {
                 } label: {
                     Image(systemName: "sparkles")
                         .font(.system(size: 14))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(.primary)
                 }
                 .accessibilityIdentifier(AccessibilityID.MainWindow.aiButton)
                 .requiresIntelligence()

@@ -18,6 +18,7 @@ struct PlayerBar: View {
     var actualColorScheme: ColorScheme = .dark
     @Binding var showFullscreenPlayer: Bool
     @Environment(PlayerBarAppearance.self) private var appearance
+    @State private var showErrorDetails = false
 
     private var effectiveColorScheme: ColorScheme {
         appearance.colorSchemeOverride ?? actualColorScheme
@@ -31,74 +32,53 @@ struct PlayerBar: View {
         effectiveColorScheme == .dark ? .white.opacity(0.6) : .black.opacity(0.6)
     }
 
+    private var progressFraction: CGFloat {
+        let duration = viewModel.duration
+        let progress = viewModel.progress
+        guard duration.isFinite, duration > 0, progress.isFinite else { return 0 }
+        return CGFloat(min(1, max(0, progress / duration)))
+    }
+
     var body: some View {
-        HStack(spacing: 12) {
-            // Tappable track info area - opens fullscreen player
-            Button {
-                showFullscreenPlayer = true
-            } label: {
-                HStack(spacing: 12) {
-                    // Thumbnail
-                    RemoteImage(url: viewModel.currentTrack?.thumbnailURL?.cardThumbnailURL, placeholder: {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(.quaternary)
-                            .overlay {
-                                Image(systemName: "music.note")
-                                    .foregroundStyle(secondaryTextColor)
-                            }
-                    })
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 40, height: 40)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-
-                    // Track info
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(viewModel.currentTrack?.title ?? "Not Playing")
-                            .font(.subheadline)
-                            .fontWeight(.medium)
-                            .foregroundStyle(primaryTextColor)
-                            .lineLimit(1)
-
-                        if let display = viewModel.currentTrack?.artistsDisplay, !display.isEmpty {
-                            Text(display)
-                                .font(.caption)
-                                .foregroundStyle(secondaryTextColor)
-                                .lineLimit(1)
+        MixtapeMiniPlayerLayout(
+            title: viewModel.currentTrack?.title ?? "Not Playing",
+            artist: viewModel.currentTrack?.artistsDisplay ?? "",
+            isPlaying: viewModel.isPlaying,
+            fraction: Double(progressFraction),
+            onOpen: { showFullscreenPlayer = true },
+            onPlayPause: { viewModel.playPause() },
+            onNext: { viewModel.next() },
+            onError: viewModel.playbackError == nil ? nil : { showErrorDetails = true },
+            onOpenWeb: viewModel.currentPlayerType == .webView ? { viewModel.revealWebPlayer() } : nil
+        ) {
+            RemoteImage(url: viewModel.currentTrack?.thumbnailURL?.cardThumbnailURL) {
+                Rectangle().fill(.quaternary)
+                    .overlay { Image(systemName: "music.note").foregroundStyle(.secondary) }
+            }
+            .aspectRatio(contentMode: .fill)
+        }
+        .sheet(isPresented: $showErrorDetails) {
+            NavigationStack {
+                ScrollView {
+                    Text(viewModel.playbackError ?? "Aucune erreur audio actuelle")
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle("Diagnostic audio")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Fermer") { showErrorDetails = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        ShareLink(item: viewModel.playbackError ?? "Aucune erreur audio") {
+                            Label("Partager", systemImage: "square.and.arrow.up")
                         }
                     }
-
-                    Spacer()
-
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .disabled(viewModel.currentTrack == nil)
-
-
-            // Play/Pause
-            Button {
-                viewModel.playPause()
-            } label: {
-                Image(systemName: viewModel.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title2)
-                    .foregroundStyle(primaryTextColor)
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.plain)
-
-            // Next
-            Button {
-                viewModel.next()
-            } label: {
-                Image(systemName: "forward.fill")
-                    .font(.title3)
-                    .foregroundStyle(primaryTextColor)
-            }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
     }
 }
 

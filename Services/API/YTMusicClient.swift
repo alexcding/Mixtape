@@ -86,6 +86,31 @@ final class YTMusicClient: YTMusicClientProtocol {
 
     // MARK: - Charts
 
+    /// Country selection belongs to this request, independent of the app's
+    /// recommendation region and of the global charts continuation cursor.
+    func getRegionalCharts(country: String) async throws -> RegionalChartDirectory {
+        guard RegionalChartDirectory.countries.contains(country) else {
+            throw YTMusicError.apiError(message: "Unsupported chart country", code: nil)
+        }
+        let data = try await request("browse", body: [
+            "browseId": "FEmusic_charts",
+            "formData": ["selectedValues": [country]],
+        ])
+        let directory = RegionalChartDirectory(json: data)
+        var evidence: [String: String] = [:]
+        let unspecified = directory.charts.filter {
+            $0.period == .current && $0.title.range(of: #"top\s*(50|100)"#, options: [.regularExpression, .caseInsensitive]) != nil
+        }
+        for chart in unspecified.prefix(3) {
+            try Task.checkCancellation()
+            if let details = try? await request("browse", body: ["browseId": "VL" + chart.id]) {
+                evidence[chart.id] = RegionalChartDirectory.sourceDescription(in: details)
+            }
+        }
+        try Task.checkCancellation()
+        return RegionalChartDirectory(json: data, periodEvidence: evidence)
+    }
+
     /// Internal storage for charts continuation token.
     private var _chartsContinuationToken: String?
 
@@ -313,7 +338,21 @@ final class YTMusicClient: YTMusicClientProtocol {
         ]
 
         let data = try await request("search", body: body)
-        let response = SearchResponseParser.parse(data)
+        guard let contents = data["contents"] as? [String: Any],
+              contents["tabbedSearchResultsRenderer"] != nil else {
+            throw YTMusicError.parseError(message: "Unexpected YouTube Music search response format")
+        }
+        var response = SearchResponseParser.parse(data)
+        if response.isEmpty && !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // YouTube can change the mixed shelf layout independently of filtered search.
+            if let fallbackSongs = try? await searchSongs(query: query), !fallbackSongs.isEmpty {
+                self.logger.info("Mixed search parser empty; song-filter fallback returned \(fallbackSongs.count) items")
+                response = SearchResponse(songs: fallbackSongs, albums: [], artists: [], playlists: [])
+            } else {
+                let keys = (data["contents"] as? [String: Any])?.keys.sorted().joined(separator: ",") ?? "none"
+                throw YTMusicError.parseError(message: "No supported search items in response. contents keys: \(keys)")
+            }
+        }
         self.logger.info("Search found \(response.songs.count) songs, \(response.albums.count) albums, \(response.artists.count) artists, \(response.playlists.count) playlists")
         return response
     }

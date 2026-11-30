@@ -13,7 +13,7 @@ import AVFoundation
 
 // MARK: - PlayerManager
 
-/// Controls music playback via a hidden WKWebView.
+/// Controls the queue, native playback and the optional Web compatibility player.
 @MainActor
 @Observable
 final class PlayerManager: NSObject, PlayerManagerProtocol {
@@ -57,17 +57,22 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
     /// Current repeat mode.
     private(set) var repeatMode: RepeatMode = .off
 
-    /// Playback queue.
-    private(set) var queue: [Song] = []
-    /// Index of current track in queue.
-    private(set) var currentIndex: Int = 0 {
-        didSet {
-            // Prefetch images when current track changes (sliding window)
-            if currentIndex != oldValue {
-                prefetchQueueImages()
-            }
+    private var playbackQueue = PlaybackQueue<Song>()
+    /// Song values remain available to existing views and AI tools.
+    var queue: [Song] { playbackQueue.entries.map(\.track) }
+    var queueEntries: [PlaybackQueue<Song>.Entry] { playbackQueue.entries }
+    var currentQueueEntry: PlaybackQueue<Song>.Entry? { playbackQueue.current }
+    var upcomingQueueEntries: [PlaybackQueue<Song>.Entry] { playbackQueue.upcoming }
+    private(set) var currentIndex: Int {
+        get { playbackQueue.currentIndex }
+        set {
+            let previous = playbackQueue.currentIndex
+            if playbackQueue.select(newValue), previous != newValue { prefetchQueueImages() }
         }
     }
+    private var queueSessionID = UUID()
+    private var activeQueueOccurrenceID: UUID?
+    private static let queueStateKey = "mixtape.playbackQueue.v40"
 
     /// Source playlist for the current queue (if playing from a playlist).
     private(set) var sourcePlaylist: Playlist?
@@ -317,8 +322,14 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
 
         self.logger.info("Player switched to: \(type(of: newPlayer))")
 
-        // If we had a track playing, reload it on the new player
-        if let videoId = currentVideoId, wasPlaying {
+        // For iOS Web Player, the browser must exist and be interactive
+        // before playback can start. It also works after the native player failed.
+        if playerType == .webView, let videoId = currentVideoId {
+            pendingPlayVideoId = videoId
+            hasUserInteractedThisSession = false
+            showMiniPlayer = true
+            self.logger.info("Presenting interactive Web Player for selected track")
+        } else if let videoId = currentVideoId, wasPlaying {
             self.logger.info("Reloading current track on new player")
             await newPlayer.loadVideo(videoId: videoId)
         }
@@ -338,31 +349,53 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
     private func setupPlayerCallbacks() {
         guard let player = audioPlayer else { return }
 
-        player.onPlaybackUpdate = { [weak self] isPlaying, currentTime, duration in
-            self?.updatePlaybackState(isPlaying: isPlaying, progress: currentTime, duration: duration)
+        player.onPlaybackUpdate = { [weak self, weak player] isPlaying, currentTime, duration in
+            guard let self, let player, self.audioPlayer === player else { return }
+            self.updatePlaybackState(isPlaying: isPlaying, progress: currentTime, duration: duration)
+            ListeningHistoryStore.shared.observePlayback(isPlaying: isPlaying, position: currentTime)
         }
 
-        player.onTrackEnded = { [weak self] in
+        player.onTrackEnded = { [weak self, weak player] in
             Task { @MainActor in
-                await self?.handleTrackEnded()
+                guard let self, let player, self.audioPlayer === player else { return }
+                await self.handleTrackEnded()
             }
         }
 
-        player.onLikeStatusChanged = { [weak self] status in
-            self?.updateLikeStatus(status)
+        player.onLikeStatusChanged = { [weak self, weak player] status in
+            guard let self, let player, self.audioPlayer === player else { return }
+            self.updateLikeStatus(status)
         }
 
-        player.onError = { [weak self] error in
-            self?.logger.error("Audio player error: \(error.localizedDescription)")
-            self?.state = .error(error.localizedDescription)
+        player.onError = { [weak self, weak player] error in
+            guard let self, let player, self.audioPlayer === player else { return }
+            let nsError = error as NSError
+            let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            let underlyingDetails = underlying.map { " | underlying: \($0.domain):\($0.code)" } ?? ""
+            let details = "\(error.localizedDescription) [\(nsError.domain):\(nsError.code)]\(underlyingDetails)"
+            self.logger.error("Audio player error: \(details)")
+            if self.currentPlayerType == .native,
+               !self.isPlayingOffline,
+               let videoId = self.currentTrack?.videoId {
+                Task { @MainActor [weak self] in
+                    await self?.fallbackToWebForCurrentTrack(
+                        videoId: videoId,
+                        reason: details
+                    )
+                }
+            } else {
+                self.state = .error(details)
+            }
         }
 
-        player.onAudioQualityChanged = { [weak self] bitrateKbps, codec in
-            self?.updateAudioQuality(bitrateKbps: bitrateKbps, codec: codec)
+        player.onAudioQualityChanged = { [weak self, weak player] bitrateKbps, codec in
+            guard let self, let player, self.audioPlayer === player else { return }
+            self.updateAudioQuality(bitrateKbps: bitrateKbps, codec: codec)
         }
 
-        player.onStateChange = { [weak self] playerState in
-            self?.handlePlayerStateChange(playerState)
+        player.onStateChange = { [weak self, weak player] playerState in
+            guard let self, let player, self.audioPlayer === player else { return }
+            self.handlePlayerStateChange(playerState)
         }
 
         // Set initial volume on player
@@ -383,6 +416,7 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
                 isPaused = true
             }
         case .ended, .error:
+            ListeningHistoryStore.shared.endPlaybackSession()
             isTransitioningTrack = false
             isPaused = true
         default:
@@ -404,6 +438,7 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
 
         // Check repeat mode
         if repeatMode == .one {
+            if let currentTrack { ListeningHistoryStore.shared.beginPlaybackSession(for: currentTrack) }
             await seek(to: 0)
             await resume()
             return
@@ -429,11 +464,161 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
 
     // MARK: - Public Methods
 
+    /// Initialize the Web compatibility engine only when explicitly requested.
+    private func prepareWebPlayerForOnlineTrack() {
+        let webPlayer = Container.shared.ytMusicWebPlayer()
+        _ = SingletonPlayerWebView.shared.getWebView(
+            webKitManager: Container.shared.webKitManager(),
+            playerManager: self
+        )
+        if self.audioPlayer !== webPlayer {
+            self.audioPlayer?.stop()
+            self.audioPlayer = webPlayer
+            setupPlayerCallbacks()
+        }
+    }
+
+    /// Avoid repeated Web fallbacks for a single native stream attempt.
+    private var attemptedWebFallbackForCurrentTrack = false
+
+    private func preparePreferredOnlinePlayer() {
+        let mode = UserDefaults.standard.string(forKey: "mixtape.ios18.streamingMode") ?? "audio"
+        // Existing "auto" preferences also use native audio on Wi-Fi and mobile.
+        let preferNativeAudio = mode != "web"
+        if preferNativeAudio {
+            let nativePlayer = Container.shared.ytMusicNativePlayer()
+            if self.audioPlayer !== nativePlayer {
+                self.audioPlayer?.stop()
+                self.audioPlayer = nativePlayer
+                setupPlayerCallbacks()
+            }
+            logger.info("Audio-only streaming selected for online track")
+        } else {
+            prepareWebPlayerForOnlineTrack()
+        }
+    }
+
+    /// Retain the same track/queue when a direct audio CDN URL fails.
+    /// The WebView is initialized only on demand; never start a second player.
+    private func fallbackToWebForCurrentTrack(videoId: String, reason: String) async {
+        guard !isPlayingOffline,
+              currentTrack?.videoId == videoId,
+              currentPlayerType == .native,
+              !attemptedWebFallbackForCurrentTrack else { return }
+        attemptedWebFallbackForCurrentTrack = true
+        // Never store signed CDN URLs in the diagnostic displayed to the user.
+        let safeReason = reason.replacingOccurrences(
+            of: #"https?://[^\s]+"#, with: "[URL]", options: .regularExpression
+        )
+        UserDefaults.standard.set(
+            String(safeReason.prefix(900)), forKey: "mixtape.ios18.lastNativeFallback"
+        )
+        let wantsPlayback = (audioPlayer as? YTMusicNativePlayer)?.wantsPlayback ?? !isPaused
+        let fallbackEnabled = UserDefaults.standard.object(forKey: "mixtape.ios18.allowWebFallback") as? Bool ?? true
+        if !fallbackEnabled || !wantsPlayback {
+            audioPlayer?.stop()
+            ListeningHistoryStore.shared.endPlaybackSession()
+            logger.warning("Native streaming failed; preserving the selected playback policy and pause intent")
+            isTransitioningTrack = false
+            isPaused = true
+            state = .error("Native audio unavailable. See Settings > Audio diagnostics.")
+            return
+        }
+        logger.warning("Audio-only failed for \(videoId): \(reason); switching SAME track to Web")
+        prepareWebPlayerForOnlineTrack()
+        isPaused = false
+        isTransitioningTrack = true
+        state = .loading
+        pendingPlayVideoId = videoId
+        progress = 0
+        duration = 0
+        if !hasUserInteractedThisSession {
+            // Use the same first-play WebView consent path as normal Web playback.
+            showMiniPlayer = true
+        } else {
+            showMiniPlayer = false
+            await audioPlayer?.loadVideo(videoId: videoId)
+        }
+    }
+
+    @ObservationIgnored private var nativeAudioWatchdogTask: Task<Void, Never>?
+    private var nativeAudioWatchdogToken = UUID()
+
+    /// Detect both a blocked first load and a stream that stops progressing later.
+    /// Pausing and seeking reset the budget; only the current request may recover.
+    private func scheduleNativeAudioWatchdog(videoId: String) {
+        nativeAudioWatchdogTask?.cancel()
+        guard currentPlayerType == .native else { return }
+        let token = UUID()
+        nativeAudioWatchdogToken = token
+        nativeAudioWatchdogTask = Task { @MainActor [weak self] in
+            var discoveryStartedAt: Date? = Date()
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(10)) }
+                catch { return }
+                guard let self, self.nativeAudioWatchdogToken == token,
+                      self.currentTrack?.videoId == videoId,
+                      !self.isPlayingOffline,
+                      let native = self.audioPlayer as? YTMusicNativePlayer else { return }
+                guard native.wantsPlayback else {
+                    discoveryStartedAt = Date()
+                    continue
+                }
+                if native.isResolvingStream {
+                    if discoveryStartedAt == nil { discoveryStartedAt = Date() }
+                    if Date().timeIntervalSince(discoveryStartedAt!) < 120 { continue }
+                    await self.fallbackToWebForCurrentTrack(
+                        videoId: videoId, reason: "Native audio discovery exceeded 120 seconds"
+                    )
+                    return
+                }
+                discoveryStartedAt = nil
+                guard let lastProgress = native.lastPlaybackProgressAt ?? native.nativeStreamFetchCompletedAt,
+                      Date().timeIntervalSince(lastProgress) >= 35 else { continue }
+                MixtapeNativeAudioTrace.add("watchdog: native audio stopped progressing")
+                await self.fallbackToWebForCurrentTrack(
+                    videoId: videoId, reason: "Native audio made no progress for 35 seconds"
+                )
+                return
+            }
+        }
+    }
+
+    /// Keep direct plays and queue navigation aligned by occurrence, then start
+    /// history before the first real playback callback (offline included).
+    private func prepareTrackSession(_ song: Song) {
+        if playbackQueue.current?.track.videoId == song.videoId {
+            playbackQueue.updateCurrent(song)
+        } else {
+            playbackQueue.replace(with: [song])
+            sourcePlaylist = nil
+            queueSessionID = UUID()
+        }
+        let occurrence = playbackQueue.current?.id
+        if activeQueueOccurrenceID != occurrence { audioPlayer?.stop() }
+        activeQueueOccurrenceID = occurrence
+        ListeningHistoryStore.shared.beginPlaybackSession(for: song)
+        WidgetSnapshotBridge.shared.updatePlayback(song: song, isPlaying: false)
+        saveQueueState()
+    }
+
     /// Plays a track by video ID.
     func play(videoId: String) async {
+        // Reuse saved metadata when the selected ID is available offline.
+        if let saved = Container.shared.downloadManager().downloads.first(where: { $0.id == videoId }) {
+            await play(song: saved.song)
+            return
+        }
+        attemptedWebFallbackForCurrentTrack = false
+        preparePreferredOnlinePlayer()
         self.logger.info("Playing video: \(videoId) [type: \(self.currentPlayerType.name)]")
         self.isPaused = false
         self.isTransitioningTrack = true
+        self.isPlayingOffline = false
+        self.progress = 0
+        self.duration = 0
+        self.seekingProgress = nil
+        self.resetTrackStatus()
         self.state = .loading
 
         // Create a minimal Song object for now
@@ -447,6 +632,7 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             videoId: videoId
         )
 
+        if let currentTrack { prepareTrackSession(currentTrack) }
         self.pendingPlayVideoId = videoId
 
         // Native player doesn't need user interaction popup (only WebView needs it)
@@ -458,7 +644,8 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             self.logger.info("Showing mini player for first-time user interaction")
         } else {
             self.showMiniPlayer = false
-            // Load the video directly via audio player
+            // A stalled native fetch must not leave this song loading indefinitely.
+            scheduleNativeAudioWatchdog(videoId: videoId)
             await audioPlayer?.loadVideo(videoId: videoId)
         }
 
@@ -469,10 +656,12 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
     /// Plays a song.
     func play(song: Song) async {
         self.logger.info("Playing song: \(song.title) [type: \(self.currentPlayerType.name)]")
+        prepareTrackSession(song)
 
         // Check for offline download — play locally
         let downloadManager = Container.shared.downloadManager()
         if let fileURL = downloadManager.localFileURL(for: song.videoId) {
+            // Playback never modifies downloaded music.
             let isOpus = fileURL.pathExtension == "opus"
             if isOpus {
                 self.logger.info("Playing offline Opus file for: \(song.title)")
@@ -484,6 +673,11 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             }
             return
         }
+
+        // Uncached tracks use the selected streaming mode; local tracks above
+        // remain completely offline and continue to use native/VLC.
+        attemptedWebFallbackForCurrentTrack = false
+        preparePreferredOnlinePlayer()
 
         self.isPaused = false
         self.isTransitioningTrack = true
@@ -524,6 +718,7 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             self.logger.info("Showing mini player for first-time user interaction")
         } else {
             self.showMiniPlayer = false
+            scheduleNativeAudioWatchdog(videoId: song.videoId)
             await audioPlayer?.loadVideo(videoId: song.videoId)
         }
 
@@ -630,10 +825,18 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
 
     /// Updates playback state from the persistent WebView observer.
     func updatePlaybackState(isPlaying: Bool, progress: Double, duration: Double) {
+        WidgetSnapshotBridge.shared.updatePlayback(song: currentTrack, isPlaying: self.isPlaying,
+            position: progress, duration: duration, isAdvancing: isPlaying)
         let previousProgress = self.progress
         self.progress = progress
         self.duration = duration
-        
+
+        // Hide Web UI only after media has actually started.
+        // The user may reopen it without an automatic re-hide.
+        if isPlaying, currentPlayerType == .webView,
+           showMiniPlayer, !hasUserInteractedThisSession {
+            confirmPlaybackStarted()
+        }
         // Update Now Playing info with current playback state and elapsed time
         if let currentTrack = self.currentTrack {
             self.updateNowPlayingInfo(title: currentTrack.title, artist: currentTrack.artistsDisplay)
@@ -817,6 +1020,10 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
         if self.isPlaying {
             await self.pause()
         } else {
+            if currentTrack == nil, let queued = playbackQueue.current ?? playbackQueue.upcoming.first {
+                await playFromQueue(id: queued.id)
+                return
+            }
             // Nothing to play - try to fetch liked songs
             guard currentTrack != nil else {
                 self.logger.debug("No track to play, fetching liked songs")
@@ -857,13 +1064,31 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
         self.logger.debug("Pausing playback")
         self.isPaused = true
         audioPlayer?.pause()
+        WidgetSnapshotBridge.shared.updatePlayback(song: currentTrack, isPlaying: false,
+            position: progress, duration: duration)
     }
 
     /// Resumes playback.
     func resume() async {
         self.logger.debug("Resuming playback")
         self.isPaused = false
-        audioPlayer?.play()
+        if state == .idle, let currentTrack {
+            // A restored queue has metadata but no loaded AVPlayer session.
+            // Queue-row and lock-screen Play must load it before requesting sound.
+            await play(song: currentTrack)
+        } else if state == .idle, let queued = playbackQueue.upcoming.first {
+            await playFromQueue(id: queued.id)
+        } else if case .error = state, let currentTrack {
+            await play(song: currentTrack)
+        } else {
+            if state == .ended {
+                if let currentTrack { ListeningHistoryStore.shared.beginPlaybackSession(for: currentTrack) }
+                await seek(to: 0)
+            }
+            audioPlayer?.play()
+        }
+        WidgetSnapshotBridge.shared.updatePlayback(song: currentTrack, isPlaying: isPlaying,
+            position: progress, duration: duration)
     }
 
     /// Skips to next track.
@@ -872,24 +1097,6 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
 
         // Prioritize local queue if we have one
         if !self.queue.isEmpty {
-            // Handle repeat one mode - replay current track
-            if self.repeatMode == .one {
-                await self.seek(to: 0)
-                await self.resume()
-                return
-            }
-
-            // Handle shuffle mode - pick random track
-            if self.shuffleEnabled {
-                let randomIndex = Int.random(in: 0 ..< self.queue.count)
-                self.currentIndex = randomIndex
-                saveQueueState()
-                if let nextSong = queue[safe: currentIndex] {
-                    await self.play(song: nextSong)
-                }
-                return
-            }
-
             // Normal next behavior
             if self.currentIndex < self.queue.count - 1 {
                 self.currentIndex += 1
@@ -950,6 +1157,8 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
         self.seekingProgress = time
         audioPlayer?.seek(to: time)
         self.progress = time
+        WidgetSnapshotBridge.shared.updatePlayback(song: currentTrack, isPlaying: isPlaying,
+            position: time, duration: duration, force: true)
     }
 
     /// Updates seeking progress while user is dragging the seek slider.
@@ -1001,6 +1210,7 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
         let status = self.shuffleEnabled ? "enabled" : "disabled"
         self.logger.info("Shuffle mode: \(status)")
         UserDefaults.standard.set(shuffleEnabled, forKey: Self.shuffleKey)
+        if shuffleEnabled { shuffleQueue() }
     }
 
     /// Cycles through repeat modes: off -> all -> one -> off.
@@ -1029,11 +1239,22 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
     /// Stops playback and clears state.
     func stop() async {
         self.logger.debug("Stopping playback")
-        await self.evaluatePlayerCommand("pauseVideo()")
+        nativeAudioWatchdogTask?.cancel()
+        nativeAudioWatchdogTask = nil
+        nativeAudioWatchdogToken = UUID()
+        audioPlayer?.stop()
+        ListeningHistoryStore.shared.endPlaybackSession()
+        activeQueueOccurrenceID = nil
+        queueSessionID = UUID()
+        pendingPlayVideoId = nil
+        showMiniPlayer = false
+        isPlayingOffline = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         self.isPaused = true
         self.isTransitioningTrack = false
         self.state = .idle
         self.currentTrack = nil
+        WidgetSnapshotBridge.shared.updatePlayback(song: nil, isPlaying: false)
         self.progress = 0
         self.duration = 0
     }
@@ -1053,9 +1274,10 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             resetPlaybackPreferences()
         }
 
-        self.queue = songs
-        self.currentIndex = safeIndex
+        playbackQueue.replace(with: songs, startingAt: safeIndex)
+        queueSessionID = UUID()
         self.sourcePlaylist = sourcePlaylist
+        if shuffleEnabled { shuffleQueue() }
 
         self.logger.info("Queue set: \(songs.count) songs, starting at index \(safeIndex)")
         saveQueueState()
@@ -1070,23 +1292,25 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
         self.logger.info("Playing with radio: \(song.title)")
 
         // Start with just this song in the queue
-        self.queue = [song]
-        self.currentIndex = 0
+        playbackQueue.replace(with: [song])
+        queueSessionID = UUID()
+        let requestID = queueSessionID
+        sourcePlaylist = nil
         saveQueueState()
         await self.play(song: song)
 
-        // Fetch radio queue in background
-        await self.fetchAndApplyRadioQueue(for: song.videoId)
+        // A later play/clear cannot be overwritten by an older radio request.
+        await self.fetchAndApplyRadioQueue(for: song.videoId, requestID: requestID)
     }
 
     /// Fetches radio queue and applies it, keeping the current song at the front.
-    private func fetchAndApplyRadioQueue(for videoId: String) async {
+    private func fetchAndApplyRadioQueue(for videoId: String, requestID: UUID) async {
         await BackgroundTaskHelper.withBackgroundTask {
-            await self.performFetchAndApplyRadioQueue(for: videoId)
+            await self.performFetchAndApplyRadioQueue(for: videoId, requestID: requestID)
         }
     }
 
-    private func performFetchAndApplyRadioQueue(for videoId: String) async {
+    private func performFetchAndApplyRadioQueue(for videoId: String, requestID: UUID) async {
         do {
             let radioSongs = try await ytMusicClient.getRadioQueue(videoId: videoId)
             guard !radioSongs.isEmpty else {
@@ -1095,155 +1319,105 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
             }
 
             // Only update if we're still playing the same song
-            guard let currentSong = self.currentTrack, currentSong.videoId == videoId else {
+            guard queueSessionID == requestID,
+                  let currentSong = self.currentTrack, currentSong.videoId == videoId else {
                 self.logger.info("Track changed, discarding radio queue")
                 return
             }
 
-            // Ensure the current song is at the front of the queue
-            // The radio queue may or may not include the seed song
-            var newQueue: [Song] = []
-
-            // Check if the current song is already in the radio queue
-            let radioContainsCurrentSong = radioSongs.contains { $0.videoId == videoId }
-
-            if radioContainsCurrentSong {
-                // Find the index of current song and reorder queue to start from it
-                if let currentSongIndex = radioSongs.firstIndex(where: { $0.videoId == videoId }) {
-                    // Put current song first, then the rest
-                    newQueue.append(currentSong)
-                    for (index, song) in radioSongs.enumerated() where index != currentSongIndex {
-                        newQueue.append(song)
-                    }
-                } else {
-                    newQueue = radioSongs
-                }
-            } else {
-                // Current song not in radio queue - prepend it
-                newQueue.append(currentSong)
-                newQueue.append(contentsOf: radioSongs)
-            }
-
-            self.queue = newQueue
-            self.currentIndex = 0
-            self.saveQueueState()
-            self.logger.info("Radio queue updated with \(newQueue.count) songs (current song at front)")
+            // Preserve additions and reorder/removal made while radio was loading.
+            var existing = Set(queue.map(\.videoId))
+            let suggestions = radioSongs.filter { existing.insert($0.videoId).inserted }
+            playbackQueue.appendSource(suggestions)
+            if shuffleEnabled { shuffleQueue() }
+            saveQueueState()
+            logger.info("Radio appended \(suggestions.count) suggestions without replacing queue additions")
         } catch {
             self.logger.warning("Failed to fetch radio queue: \(error.localizedDescription)")
         }
     }
 
-    /// Clears the playback queue except for the currently playing track.
+    /// Clear upcoming music without interrupting the current occurrence.
     func clearQueue() {
-        guard let currentTrack else {
-            self.queue = []
-            self.currentIndex = 0
-            saveQueueState()
-            return
-        }
-        // Keep only the current track
-        self.queue = [currentTrack]
-        self.currentIndex = 0
+        queueSessionID = UUID()
+        if let currentTrack { playbackQueue.updateCurrent(currentTrack) }
+        playbackQueue.clearUpcoming()
+        sourcePlaylist = nil
         saveQueueState()
-        self.logger.info("Queue cleared, keeping current track")
     }
 
-    /// Plays a song from the queue at the specified index.
     func playFromQueue(at index: Int) async {
-        guard index >= 0, index < self.queue.count else { return }
-        self.currentIndex = index
+        guard playbackQueue.select(index), let song = playbackQueue.current?.track else { return }
         saveQueueState()
-        if let song = queue[safe: index] {
-            await self.play(song: song)
-        }
+        await play(song: song)
     }
 
-    /// Inserts songs immediately after the current track.
-    /// - Parameter songs: The songs to insert into the queue.
+    func playFromQueue(id: UUID) async {
+        guard let index = playbackQueue.entries.firstIndex(where: { $0.id == id }) else { return }
+        await playFromQueue(at: index)
+    }
+
+    /// Additions play FIFO ahead of the playlist or radio's remaining songs.
+    func addToQueue(_ songs: [Song]) {
+        playbackQueue.insert(songs, placement: .afterUserAdditions)
+        saveQueueState()
+    }
+
     func insertNextInQueue(_ songs: [Song]) {
-        guard !songs.isEmpty else { return }
-        let insertIndex = min(self.currentIndex + 1, self.queue.count)
-        self.queue.insert(contentsOf: songs, at: insertIndex)
+        playbackQueue.insert(songs, placement: .next)
         saveQueueState()
-        self.logger.info("Inserted \(songs.count) songs at position \(insertIndex)")
     }
 
-    /// Removes songs from the queue by video ID.
-    /// - Parameter videoIds: Set of video IDs to remove.
-    func removeFromQueue(videoIds: Set<String>) {
-        let previousCount = self.queue.count
-        self.queue.removeAll { videoIds.contains($0.videoId) }
-
-        // Adjust currentIndex if needed
-        if let current = currentTrack,
-           let newIndex = queue.firstIndex(where: { $0.videoId == current.videoId })
-        {
-            self.currentIndex = newIndex
-        } else if self.currentIndex >= self.queue.count {
-            self.currentIndex = max(0, self.queue.count - 1)
-        }
-
-        saveQueueState()
-        self.logger.info("Removed \(previousCount - self.queue.count) songs from queue")
-    }
-
-    /// Reorders the queue based on a new order of video IDs.
-    /// - Parameter videoIds: The new order of video IDs.
-    func reorderQueue(videoIds: [String]) {
-        var reordered: [Song] = []
-        var videoIdToSong: [String: Song] = [:]
-
-        for song in self.queue {
-            videoIdToSong[song.videoId] = song
-        }
-
-        for videoId in videoIds {
-            if let song = videoIdToSong[videoId] {
-                reordered.append(song)
-            }
-        }
-
-        self.queue = reordered
-
-        // Update currentIndex to match current track's new position
-        if let current = currentTrack,
-           let newIndex = queue.firstIndex(where: { $0.videoId == current.videoId })
-        {
-            self.currentIndex = newIndex
-        }
-
-        saveQueueState()
-        self.logger.info("Queue reordered with \(reordered.count) songs")
-    }
-
-    /// Shuffles the queue, keeping the current track in place at the front.
-    func shuffleQueue() {
-        guard self.queue.count > 1 else { return }
-
-        // Remove current track, shuffle the rest, put current track at front
-        if let currentSong = queue[safe: currentIndex] {
-            var shuffled = self.queue
-            shuffled.remove(at: self.currentIndex)
-            shuffled.shuffle()
-            shuffled.insert(currentSong, at: 0)
-            self.queue = shuffled
-            self.currentIndex = 0
-        } else {
-            self.queue.shuffle()
-            self.currentIndex = 0
-        }
-
-        saveQueueState()
-        self.logger.info("Queue shuffled")
-    }
-
-    /// Adds songs to the end of the queue.
-    /// - Parameter songs: The songs to append to the queue.
+    /// Explicit end placement, distinct from the user additions' priority block.
     func appendToQueue(_ songs: [Song]) {
-        guard !songs.isEmpty else { return }
-        self.queue.append(contentsOf: songs)
+        playbackQueue.insert(songs, placement: .end)
         saveQueueState()
-        self.logger.info("Appended \(songs.count) songs to queue")
+    }
+
+    func removeQueueEntry(id: UUID) {
+        playbackQueue.remove(ids: [id])
+        saveQueueState()
+    }
+
+    func moveQueueEntryToNext(id: UUID) {
+        playbackQueue.moveToNext(id: id)
+        saveQueueState()
+    }
+
+    func moveQueueEntryToEnd(id: UUID) {
+        playbackQueue.moveToEnd(id: id)
+        saveQueueState()
+    }
+
+    func moveUpcomingQueue(from offsets: IndexSet, to destination: Int) {
+        playbackQueue.moveUpcoming(from: offsets, to: destination)
+        saveQueueState()
+    }
+
+    /// Legacy AI tools remove matching upcoming/history occurrences, preserving
+    /// the current occurrence even when the same video is present more than once.
+    func removeFromQueue(videoIds: Set<String>) {
+        let ids = Set(playbackQueue.entries.filter { videoIds.contains($0.track.videoId) }.map(\.id))
+        playbackQueue.remove(ids: ids)
+        saveQueueState()
+    }
+
+    /// Consume each requested occurrence once and retain omitted upcoming songs.
+    func reorderQueue(videoIds: [String]) {
+        var remaining = playbackQueue.upcoming
+        var ids: [UUID] = []
+        for videoID in videoIds {
+            guard let index = remaining.firstIndex(where: { $0.track.videoId == videoID }) else { continue }
+            ids.append(remaining.remove(at: index).id)
+        }
+        playbackQueue.reorderUpcoming(ids: ids)
+        saveQueueState()
+    }
+
+    func shuffleQueue() {
+        var generator = SystemRandomNumberGenerator()
+        playbackQueue.shuffleUpcoming(using: &generator)
+        saveQueueState()
     }
 
     // MARK: - Like/Dislike/Library Actions
@@ -1415,6 +1589,12 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
                     feedbackTokens: songData.feedbackTokens
                 )
 
+                if let currentTrack {
+                    playbackQueue.updateCurrent(currentTrack)
+                    ListeningHistoryStore.shared.updateCurrentSong(currentTrack)
+                    WidgetSnapshotBridge.shared.updatePlayback(song: currentTrack, isPlaying: isPlaying)
+                    saveQueueState()
+                }
                 // Update service state
                 if let likeStatus = songData.likeStatus {
                     self.currentTrackLikeStatus = likeStatus
@@ -1435,24 +1615,24 @@ final class PlayerManager: NSObject, PlayerManagerProtocol {
     private func saveQueueState() {
         AppDefaults.shared.savedQueue = queue
         AppDefaults.shared.savedQueueIndex = currentIndex
+        if let data = try? JSONEncoder().encode(playbackQueue) {
+            UserDefaults.standard.set(data, forKey: Self.queueStateKey)
+        }
         logger.debug("Saved queue state: \(self.queue.count) songs, index \(self.currentIndex)")
     }
 
     /// Restores the queue and current track from persistent storage.
     private func restoreQueueState() {
-        guard let savedQueue = AppDefaults.shared.savedQueue, !savedQueue.isEmpty else {
-            logger.debug("No saved queue to restore")
+        if let data = UserDefaults.standard.data(forKey: Self.queueStateKey),
+           let saved = try? JSONDecoder().decode(PlaybackQueue<Song>.self, from: data), saved.isValid {
+            playbackQueue = saved
+            currentTrack = saved.current?.track
             return
         }
-
-        let savedIndex = AppDefaults.shared.savedQueueIndex
-        let safeIndex = max(0, min(savedIndex, savedQueue.count - 1))
-
-        queue = savedQueue
-        currentIndex = safeIndex
-        currentTrack = savedQueue[safeIndex]
-
-        logger.info("Restored queue state: \(savedQueue.count) songs, index \(safeIndex), track: \(self.currentTrack?.title ?? "unknown")")
+        guard let songs = AppDefaults.shared.savedQueue, !songs.isEmpty else { return }
+        playbackQueue.replace(with: songs, startingAt: AppDefaults.shared.savedQueueIndex)
+        currentTrack = playbackQueue.current?.track
+        saveQueueState()
     }
 
     // MARK: - Private Methods
